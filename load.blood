@@ -1,0 +1,54 @@
+namespace lab
+
+priv fn capture(program:str,args:Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd=std.sys.command(program)
+    cmd.args=args.clone()
+    let out=std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code:0 }) {
+        std.sys.Stdio.eprintln(out.stderr)
+        assert false
+    }
+    out.stdout.clone()
+}
+
+priv fn gpu_usage() -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let raw=capture("/usr/sbin/ioreg",["-r","-c","AGXAccelerator","-d","1"])?
+    let fields=std.text.split(raw,"\"Device Utilization %\"=")
+    assert fields.len()==2
+    let value=std.num.parse_u64(std.text.split(fields[1],",")[0]) ?? 101u64
+    assert value<=100
+    value
+}
+
+priv fn idle_percent(raw:str) -> f64 {
+    let samples=std.text.split(raw,"CPU usage: ")
+    assert samples.len()>=3
+    let parts=std.text.split(samples[samples.len()-1],"% idle")
+    assert parts.len()>=2
+    let idle=std.text.split(parts[0],",")
+    let value=std.num.parse_f64(std.text.trim(idle[idle.len()-1])) ?? -1.0f64
+    assert value>=0.0 && value<=100.0
+    value
+}
+
+test "ignore the first cumulative top sample" {
+    assert idle_percent("CPU usage: 1% user, 2% sys, 97% idle\nCPU usage: 11.5% user, 3% sys, 85.5% idle\n")==85.5
+}
+
+// Allow the previous GPU batch to age out of the driver's activity window.
+// Only pre-round readings determine eligibility. Never reject a slow result.
+priv fn gate(root:str,key:str,mut trace:std.text.Builder,limit:u64) -> bool
+    needs { std.sys.Host } fails { std.sys.IoError } {
+    for attempt in 0..limit {
+        let raw=capture("/usr/bin/top",["-l","2","-s","1","-n","0"])?
+        let idle=idle_percent(raw)
+        let gpu=gpu_usage()?
+        let now=std.text.trim(capture("/bin/date",["-u","+%FT%TZ"])?)
+        let low=idle>=75.0 && gpu<=10
+        trace.push_str("$key,$attempt,$now,$idle,$gpu,$low\n")
+        std.sys.Fs.write_atomic("$root/load.csv",trace.view_of())?
+        if low { return true }
+        if attempt%10==0 { std.sys.Stdio.eprintln("Waiting for idle capacity · CPU idle $idle% · GPU busy $gpu%") }
+    }
+    false
+}

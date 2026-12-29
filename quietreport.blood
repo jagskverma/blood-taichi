@@ -1,0 +1,151 @@
+namespace report
+
+priv fn comparison(base:[u64],candidate:[u64]) -> (u64,f64,f64,f64) {
+    assert base.len()==candidate.len() && (base.len()==12 || base.len()==20)
+    let half=base.len()/2
+    let wins=0u64
+    let ratios:Vec<u64> = []
+    for i in 0..base.len() {
+        if candidate[i]<base[i] { wins+=1 }
+        ratios.push(base[i]*1000000/candidate[i])
+    }
+    ratios.sort()
+    (wins,median(ratios[0..half])/1000000.0,median(ratios)/1000000.0,median(ratios[half..ratios.len()])/1000000.0)
+}
+
+test "paired speedup, strict wins and hinges" {
+    let base=[1u64,12,3,10,5,8,7,6,9,4,11,2]
+    let (wins,lo,mid,hi)=comparison(base,Vec.filled(12,2u64))
+    assert wins==10 && lo==1.75 && mid==3.25 && hi==4.75
+}
+
+priv fn quiet_report(root:str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let groups=root=="results/groups"
+    let rounds=if groups { 20u64 } else { 12u64 }
+    let aligned=root=="results/aligned"
+    let atomic=root=="results/atomic"
+    let focus=atomic || root=="results/scatter"
+    let protocol=if groups { "GROUPS" } else if atomic { "ATOMIC" } else if focus { "SCATTER" } else { "QUIET" }
+    let lines=std.text.split(std.sys.Fs.read_text("$root/samples.csv") ?? "","\n")
+    let load=std.text.split(std.sys.Fs.read_text("$root/load.csv") ?? "","\n")
+    assert lines.len()==(if groups { 402u64 } else if atomic { 50u64 } else if focus { 98u64 } else if aligned { 218u64 } else { 158u64 })
+    let table=std.text.Builder.new()
+    let phases=std.text.Builder.new()
+    let mem=std.text.Builder.new()
+    table.push_str("# M5 Metal · large fields\n\n[Protocol](../../${protocol}.md) · [Raw samples](samples.csv) · [Load log](load.csv) · [Memory](memory.md) · [Transfers](transfers.md)\n\n")
+    table.push_str("All times are median milliseconds per call. The last two columns compare each method with Taichi in the same round. Brackets show the middle half of the paired speedups. Logical GB/s assumes 20 bytes per gather and 36 per scatter.\n\n")
+    table.push_str("| Grid · calls | Operation | Method | ms | Gcell/s | GB/s | Speedup [Q1–Q3] | Wins |\n|:--|:--|:--|--:|--:|--:|--:|--:|\n")
+    mem.push_str("# Peak process memory\n\nMedians in MiB before export. Reduction relative to Taichi. Negative numbers indicate higher use. RSS and Darwin footprint overlap. Neither measures GPU allocation alone.\n\n")
+    mem.push_str("| Grid · calls | Operation | Method | RSS | Reduction | Footprint | Reduction |\n|:--|:--|:--|--:|--:|--:|--:|\n")
+    phases.push_str("# Median transfers and worker time\n\nMilliseconds per process. Setup includes staging the input and clearing the destination. Export includes synchronized readback and file output. These phases include row packing and unpacking for the aligned variants. Total also includes launch, warmup and shutdown.\n\n| Grid · calls | Operation | Method | Read | Setup | First | Timed batch | Export | Total |\n|:--|:--|:--|--:|--:|--:|--:|--:|--:|\n")
+    let changes=std.text.Builder.new()
+    if groups {
+        changes.push_str("# Changing the threadgroup to 1024 × 1\n\nThe two columns of times show median ms per step for the same shader. Ratios compare the control with the new group in each round. Above 1× favors 1024 × 1. Brackets show the middle half of 20 pairs.\n\n")
+        changes.push_str("| Grid | Control | Control ms | 1024 × 1 ms | Group speedup [Q1–Q3] | Wins |\n|:--|:--|--:|--:|--:|--:|\n")
+    }
+    let title=if groups { "Metal · threadgroup comparison" } else if atomic { "Metal · direct atomic scatter" } else if focus { "Metal · large-grid scatter" } else if aligned { "Metal · aligned rows" } else { "Metal · large grids" }
+    let svg=chart_head(title,if groups { 680u64 } else if atomic { 238u64 } else if focus { 340u64 } else if aligned { 578u64 } else { 408u64 },true,"$rounds")
+    let index=0u64
+    for shape in [(4096u64,10u64,"gather"),(8192,10,"gather"),(4096,100,"gather"),
+                  (4096,10,"scatter"),(8192,10,"scatter")] {
+        let (r,steps,op)=shape
+        let c=2*r
+        if groups && steps!=10 { continue }
+        if atomic && r!=8192 { continue }
+        if focus && op=="gather" { continue }
+        let width=if groups { 5u64 } else if focus || (aligned && op=="gather") { 4u64 } else if aligned || op=="gather" { 3u64 } else { 2u64 }
+        let ti=series(lines,r,c,op,steps,"ti_metal",width,rounds)
+        let accepted=Vec.filled(rounds,false)
+        for i in 1..load.len() {
+            if load[i]=="" { continue }
+            let f=std.text.split(load[i],",")
+            if num(f[0])!=r || num(f[1])!=c || num(f[3])!=steps || f[2]!=op || f[9]!="true" { continue }
+            assert (std.num.parse_f64(f[7]) ?? 0.0f64)>=75.0 && num(f[8])<=10
+            accepted[num(f[4])]=true
+        }
+        for ok in accepted { assert ok }
+        let methods=m5.group_methods(op=="gather")
+        let names=if atomic { m5.atomic_finalists() } else if focus { m5.finalists() } else { ["ti_metal","gather4","tall4","pad8"] }
+        for k in 0..width {
+            let name=if groups { methods[k] } else if focus { names[k] } else if aligned && k==2 && op=="scatter" { "padScatter" } else if aligned && k==2 { "pad4" } else if k==1 && op=="scatter" { "scatter" } else { names[k] }
+            let label=if k==0 { "Taichi" } else { name }
+            let a=series(lines,r,c,op,steps,name,width,rounds)
+            let ns=summary(a[17])/steps.to_f64()
+            let rate=(r*c).to_f64()/ns
+            let bytes=if op=="gather" { 20.0f64 } else { 36.0f64 }
+            let (wins,lo,mid,hi)=comparison(ti[17],a[17])
+            let grid="$r × $c · $steps"
+            let key="| $grid | $op | $label |"
+            table.push_str("$key ${fixed(ns/1000000.0)} | ${fixed(rate)} | ${fixed(rate*bytes)} |")
+            if k==0 { table.push_str(" — | — |\n") }
+            else {
+                table.push_str(" ${fixed(mid)}× [${fixed(lo)}–${fixed(hi)}] | $wins/$rounds |\n")
+                chart_point(mut svg,135+index*34,grid,label,lo,mid,hi,true)
+                index+=1
+            }
+            if groups && k>0 && k%2==0 {
+                let old=methods[k-1]
+                let control=series(lines,r,c,op,steps,old,width,rounds)
+                let ms=summary(control[17])/steps.to_f64()/1000000.0
+                let (count,q1,ratio,q3)=comparison(control[17],a[17])
+                changes.push_str("| $r × $c | $old | ${fixed(ms)} | ${fixed(ns/1000000.0)} | ${fixed(ratio)}× [${fixed(q1)}–${fixed(q3)}] | $count/$rounds |\n")
+            }
+            phases.push_str(key)
+            for col in [13u64,14,15,17,19,10] {
+                phases.push_str(" ${fixed(summary(a[col])/1000000.0)} |")
+            }
+            phases.push_str("\n")
+            mem.push_str(key)
+            for col in [18u64,20] {
+                let apeak=summary(a[col])
+                let saving=100.0*(1.0-apeak/summary(ti[col]))
+                let reduction=if k==0 { "—" } else { "${fixed(saving)}%" }
+                mem.push_str(" ${fixed(apeak/1048576.0)} | $reduction |")
+            }
+            mem.push_str("\n")
+        }
+    }
+    if groups { std.sys.Fs.write_atomic("$root/changes.md",changes.view_of())? }
+    svg.push_str("</svg>")
+    std.sys.Fs.write_atomic("$root/transfers.md",phases.view_of())?
+    std.sys.Fs.write_atomic("$root/metal.svg",svg.view_of())?
+    std.sys.Fs.write_atomic("$root/tables.md",table.view_of())?
+    std.sys.Fs.write_atomic("$root/memory.md",mem.view_of())?
+}
+
+// Development only. Do not mix these short batches with the paired trials.
+priv fn screen_table(direct:bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let root=if direct { "results/atomic/search" } else { "results/scatter/search" }
+    let rows=std.text.split(std.sys.Fs.read_text("$root/search.csv") ?? "","\n")
+    let out=std.text.Builder.new()
+    out.push_str("# Scatter screen on 8192 × 16384\n\nMedian milliseconds per step across three five-call batches by threadgroup size. [Raw data](search.csv) · [Starting load](load.csv) · [Confirmation](../tables.md)\n\n")
+    let kinds=if direct { m5.direct_kinds() } else { m5.scatter_kinds() }
+    let groups=if direct { m5.direct_groups() } else { m5.scatter_groups() }
+    out.push_str("| Kernel |")
+    for group in groups {
+        let g=std.text.split(group,"_")
+        out.push_str(" ${g[0]} × ${g[1]} |")
+    }
+    out.push_str("\n|:--|")
+    for group in groups { out.push_str("--:|") }
+    out.push_str("\n")
+    for kind in kinds {
+        out.push_str("| $kind |")
+        for group in groups {
+            let times:Vec<u64> = []
+            for i in 1..rows.len() {
+                if rows[i]=="" { continue }
+                let f=std.text.split(rows[i],",")
+                if num(f[0])!=8192 || f[3]!="${kind}_$group" { continue }
+                assert num(f[1])==16384 && num(f[2])==times.len()
+                assert num(f[4])==5 && num(f[6])==8194*16386
+                times.push(num(f[5]))
+            }
+            assert times.len()==3
+            times.sort()
+            out.push_str(" ${fixed(times[1].to_f64()/5000000.0)} |")
+        }
+        out.push_str("\n")
+    }
+    std.sys.Fs.write_atomic("$root/table.md",out.view_of())?
+}

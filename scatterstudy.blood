@@ -1,0 +1,30 @@
+namespace m5
+
+pub fn scatter_kinds() -> Vec<str> {
+    ["scatter","padScatter","push4","fold4","foldTile","owner","owner4","owner8"]
+}
+
+pub fn scatter_groups() -> Vec<str> {
+    ["32_8","256_1","64_4","128_2"]
+}
+
+// Frozen before the separate, balanced confirmation run.
+pub fn finalists() -> [str;4] {
+    ["ti_metal","padScatter_64_4","foldTile_256_1","owner4_128_2"]
+}
+
+// Test source schedules and storage independently of threadgroup width.
+// The suffix after "atStride" selects the row count on the host.
+pub fn direct_kinds() -> Vec<str> {
+    ["scatter","padScatter","atDown","atSides","atV2","atV4","atStride2","atStride4","atStride16","atCompact4",
+     "atTightDown","atTightSides"]
+}
+
+pub fn direct_groups() -> Vec<str> {
+    ["32_1","64_1","128_1","256_1","512_1","64_4","1024_1","256_2","512_2"]
+}
+
+// Confirmation includes the previous direct implementation as a control.
+pub fn atomic_finalists() -> [str;4] {
+    ["ti_metal","padScatter_64_4","padScatter_1024_1","atTightSides_1024_1"]
+}

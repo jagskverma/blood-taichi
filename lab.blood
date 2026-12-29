@@ -1,0 +1,105 @@
+namespace lab
+
+priv fn invoke(program:str,args:Vec<str>) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd=std.sys.command(program)
+    cmd.args=args.clone()
+    let start=std.sys.Clock.now()
+    let out=std.sys.Process.run_status(cmd)?
+    let elapsed=std.sys.Clock.now()-start
+    if !(out.status is .Code { code:0 }) {
+        std.sys.Stdio.eprintln(out.stdout)
+        std.sys.Stdio.eprintln(out.stderr)
+        assert false
+    }
+    elapsed
+}
+
+// Rotate all eight slots once per size. Adjacent methods do not overlap.
+priv fn run(rows:u64,cols:u64,trial:u64,timed:bool,mut log:std.text.Builder)
+    needs { std.sys.Host,IO } fails { std.sys.IoError } {
+    let mode=if timed { "bench" } else { "check" }
+    let x=verify.input(rows,cols)
+    save("build/input.bin",x)
+    let steps=if !timed { 3u64 } else if rows*cols<=524288 { 100u64 } else { 10u64 }
+    let calls=if timed { steps*2 } else { steps }
+    let g=verify.oracle(x,rows,cols,false,calls)
+    let s=verify.oracle(x,rows,cols,true,calls)
+    let y=Vec.filled(x.len(),0.0f32)
+    let names=["ti1","split","ti4","parallel","plain","ti_add","scatter","tiled"]
+    std.sys.Stdio.eprintln("$mode $rows × $cols   round ${trial+1}")
+    for pos in 0u64..8 {
+        let k=(pos+trial)%8
+        let kind=names[k]
+        let threads=if k==2 || k==3 { 4u64 } else { 1u64 }
+        let add=k==5 || k==6
+        let op=if add { "scatter" } else { "gather" }
+        let total=if k==0 || k==2 || k==5 {
+            invoke(".venv/bin/python",["comparison/adapter.py",mode.clone(),op.clone(),"$rows","$cols","$threads","$steps"])?
+        } else {
+            invoke("/usr/bin/env",["BLOOD_THREADS=$threads","./build/lab","worker",kind.clone(),"$rows","$cols","$steps","$threads",mode.clone()])?
+        }
+        let stats=std.sys.Fs.read_text("build/stats") ?? ""
+        assert std.text.split(stats,",").len()==9
+        load("build/output.bin",mut y)
+        for i in 0..y.len() {
+            let expected=if add { s[i] } else { g[i] }
+            if y[i]!=expected {
+                std.sys.Stdio.eprintln("$kind [$i] expected $expected got ${y[i]}")
+                assert false
+            }
+        }
+        log.push_str("$rows,$cols,$trial,$pos,$op,$kind,$threads,$steps,$calls,${y.len()},$total,$stats\n")
+    }
+}
+
+priv fn sweep(timed:bool) needs { std.sys.Host,IO } fails { std.sys.IoError } {
+    let log=std.text.Builder.new()
+    log.push_str("rows,cols,trial,position,operation,method,threads,steps_per_batch,total_calls,verified_cells,process_ns,imports_ns,init_ns,read_ns,setup_ns,first_ns,rest_warm_ns,timed_ns,peak_bytes,export_ns\n")
+    let file=if timed { "samples" } else { "checks" }
+    if !timed {
+        for shape in [(1u64,1u64),(1,9),(7,1),(2,2),(3,5),(17,31),(35,131)] {
+            let (rows,cols)=shape
+            run(rows,cols,0,false,mut log)?
+        }
+    }
+    let rounds=if timed { 8u64 } else { 1u64 }
+    let sizes=[32u64,128,512,2048,4096]
+    for trial in 0..rounds {
+        for j in 0..sizes.len() {
+            let rows=sizes[(trial+j)%sizes.len()]
+            run(rows,rows*2,trial,timed,mut log)?
+            std.sys.Fs.write_atomic("results/$file.csv",log.view_of())?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    let start=std.sys.Clock.now()
+    let action=std.sys.Env.arg(0) ?? ""
+    provide { std.Unsafe } {
+        provide { IO,m5.Driver,std.tasks.PoolTasks } {
+            if action=="worker" { worker(start)?; return }
+            if action=="metal-worker" { metal_worker(start)?; return }
+            if action=="metal-demo" { smoke(); return }
+            if action=="scatter-demo" { scatter_smoke(false); return }
+            if action=="screen" { screen()?; return }
+            if action=="groups" || action=="groups-resume" { quiet(action=="groups-resume","results/groups")?; return }
+            if action=="atomic-demo" { scatter_smoke(true); return }
+            if action=="atomic" || action=="atomic-resume" { quiet(action=="atomic-resume","results/atomic")?; return }
+            if action=="atomic-screen" || action=="atomic-screen-resume" { scatter_screen(action=="atomic-screen-resume",true)?; return }
+            if action=="scatter-screen" || action=="scatter-screen-resume" { scatter_screen(action=="scatter-screen-resume",false)?; return }
+            if action=="scatter" || action=="scatter-resume" { quiet(action=="scatter-resume","results/scatter")?; return }
+            if action=="aligned" || action=="aligned-resume" { quiet(action=="aligned-resume","results/aligned")?; return }
+            if action=="quiet" || action=="quiet-resume" { quiet(action=="quiet-resume","results/quiet")?; return }
+            if action=="m5" || action=="m5-check" || action=="m5-tune" {
+                let tuning=action=="m5-tune"
+                compare_m5(false,tuning)?
+                if action!="m5-check" { compare_m5(true,tuning)? }
+                return
+            }
+            assert action=="check" || action=="bench"
+            sweep(false)?
+            if action=="bench" { sweep(true)? }
+        }
+    }
+}

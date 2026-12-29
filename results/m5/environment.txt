@@ -1,0 +1,22 @@
+Tue Dec 29 05:29:32 UTC 2026
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+machdep.cpu.brand_string: Apple M5
+hw.memsize: 25769803776
+hw.ncpu: 10
+hw.perflevel0.physicalcpu: 4
+hw.perflevel1.physicalcpu: 6
+      Chipset Model: Apple M5
+      Total Number of Cores: 10
+      Metal Support: Metal 4
+blood 0.0.25 (store vintage #e480e909)
+[Taichi] version 1.7.4, llvm 15.0.7, commit b4b956fd, osx, python 3.11.15
+[Taichi] Starting on arch=metal
+Arch.metal
+Blood --release --opt 3, BLOOD_THREADS=1 for the Metal worker and 10 for CPU.
+See the runtime dependency pins and Python version in comparison/requirements.txt and results/environment.txt.
+Taichi enable_fallback=False, fast_math=False, offline_cache=False.
+Metal math mode safe, primary 32 × 8, follow-up also 256 × 1.
+Main run real 262.23 seconds including preflight, child startup and verification.
+Follow-up real 75.11 seconds including preflight, child startup and verification.

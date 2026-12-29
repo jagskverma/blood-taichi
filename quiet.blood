@@ -1,0 +1,100 @@
+namespace lab
+
+priv fn quiet_case(root:str,rows:u64,cols:u64,op:str,steps:u64,timed:bool,
+                   mut log:std.text.Builder,mut trace:std.text.Builder,mut skip:u64)
+    needs { std.sys.Host,IO } fails { std.sys.IoError } {
+    let groups=root=="results/groups"
+    let rounds=if !timed { 1u64 } else if groups { 20u64 } else { 12u64 }
+    let gather=op=="gather"
+    let aligned=root=="results/aligned"
+    let atomic=root=="results/atomic"
+    let focus=atomic || root=="results/scatter"
+    let width=if groups { 5u64 } else if focus || (aligned && gather) { 4u64 } else if aligned || gather { 3u64 } else { 2u64 }
+    if skip>=rounds*width { skip-=rounds*width; return }
+    let names=if atomic { m5.atomic_finalists() } else if focus { m5.finalists() }
+        else if aligned && !gather { ["ti_metal","scatter","padScatter",""] }
+        else if aligned { ["ti_metal","gather4","pad4","pad8"] }
+        else { ["ti_metal","tall4","gather4","scatter"] }
+    let methods=m5.group_methods(gather)
+    let mode=if timed { "stress" } else { "preflight" }
+    let calls=if timed { 2*steps } else { steps }
+    assert calls<=200
+    let x=verify.input(rows,cols)
+    save("build/input.bin",x)
+    let expected=verify.oracle(x,rows,cols,!gather,calls)
+    let y=Vec.filled(x.len(),0.0f32)
+    let file=if timed { "samples" } else { "checks" }
+    for trial in 0..rounds {
+        if skip>=width { skip-=width; continue }
+        assert skip==0
+        let key="$rows,$cols,$op,$steps,$trial"
+        std.sys.Stdio.eprintln("$mode $key")
+        if timed && !gate(root,key,mut trace,120)? {
+            std.sys.Stdio.eprintln("Busy host. Resume from the last complete round with the matching -resume command.")
+            assert false
+        }
+        for pos in 0..width {
+            // Rotate all positions. Reverse every other three-way round.
+            let shift=if width==4 {
+                // Balanced four-treatment Latin square, reverse included.
+                let order=[0u64,1,3,2]
+                order[pos]
+            } else if width==3 && trial%2==1 { width-pos } else { pos }
+            let slot=if groups { m5.group_slot(trial,pos) } else { (trial+shift)%width }
+            let name=if groups { methods[slot] } else if !focus && !gather && slot==1 { "scatter" } else { names[slot] }
+            let total=if slot==0 {
+                invoke(".venv/bin/python",["comparison/adapter.py",mode.clone(),op.clone(),
+                    "$rows","$cols","1","$steps","1"])?
+            } else {
+                invoke("/usr/bin/env",["BLOOD_THREADS=1","./build/lab","metal-worker",
+                    name.clone(),"$rows","$cols","$steps",mode.clone()])?
+            }
+            let stats=std.sys.Fs.read_text("build/stats") ?? ""
+            let peak=std.num.parse_u64(std.sys.Fs.read_text("build/footprint") ?? "") ?? 0u64
+            assert std.text.split(stats,",").len()==9 && peak>0
+            load("build/output.bin",mut y)
+            assert y==expected
+            log.push_str("$rows,$cols,$trial,$pos,$op,$name,1,$steps,$calls,${y.len()},$total,$stats,$peak\n")
+        }
+        std.sys.Fs.write_atomic("$root/$file.csv",log.view_of())?
+    }
+}
+
+priv fn quiet(resume:bool,root:str) needs { std.sys.Host,IO } fails { std.sys.IoError } {
+    let atomic=root=="results/atomic"
+    let focus=atomic || root=="results/scatter"
+    let header="rows,cols,trial,position,operation,method,host_threads,steps_per_batch,total_calls,verified_cells,process_ns,imports_ns,init_ns,read_ns,setup_ns,first_ns,rest_warm_ns,timed_ns,peak_bytes,export_ns,peak_footprint_bytes\n"
+    let trace=std.text.Builder.new()
+    let log=std.text.Builder.new()
+    let skip=0u64
+    if !resume || root!="results/quiet" {
+        let checks=std.text.Builder.new()
+        checks.push_str(header)
+        for shape in [(1u64,1u64),(1,9),(7,1),(17,30),(35,131),(4096,8192),(8192,16384)] {
+            let (r,c)=shape
+            for op in ["gather","scatter"] {
+                if atomic && r==4096 { continue }
+                if focus && op=="gather" { continue }
+                quiet_case(root,r,c,op,3,false,mut checks,mut trace,mut skip)?
+            }
+        }
+    }
+    if !resume {
+        trace.push_str("rows,cols,operation,steps,trial,attempt,utc,cpu_idle_pct,gpu_busy_pct,accepted\n")
+        log.push_str(header)
+        std.sys.Fs.write_atomic("$root/samples.csv",header)?
+    } else {
+        let prev=std.sys.Fs.read_text("$root/samples.csv") ?? ""
+        assert prev.starts_with(header)
+        log.push_str(prev)
+        trace.push_str(std.sys.Fs.read_text("$root/load.csv") ?? "")
+        skip=std.text.split(prev,"\n").len()-2
+    }
+    if !focus {
+        quiet_case(root,4096,8192,"gather",10,true,mut log,mut trace,mut skip)?
+        quiet_case(root,8192,16384,"gather",10,true,mut log,mut trace,mut skip)?
+        if root!="results/groups" { quiet_case(root,4096,8192,"gather",100,true,mut log,mut trace,mut skip)? }
+    }
+    if !atomic { quiet_case(root,4096,8192,"scatter",10,true,mut log,mut trace,mut skip)? }
+    quiet_case(root,8192,16384,"scatter",10,true,mut log,mut trace,mut skip)?
+}

@@ -1,0 +1,97 @@
+namespace verify
+
+// Values are exact multiples of 2^-12. Even 200 * 4 summands fit in
+// f32's significand, so atomic addition order needs no tolerance.
+pub fn input(rows:u64,cols:u64) -> Vec<f32> {
+    let x=Vec.filled(grid.length(rows,cols),0.0f32)
+    let state=7219u64
+    for r in 1..rows+1 {
+        for c in 1..cols+1 {
+            state=state*48271%2147483647
+            x[r*(cols+2)+c]=(state%4096).to_f32()/4096.0
+        }
+    }
+    move x
+}
+
+// Independent source-to-destination expansion for gather. Reverse offsets
+// for scatter. Compute the expected sum once, then scale by call count.
+pub fn oracle(x:[f32],rows:u64,cols:u64,scatter:bool,calls:u64) -> Vec<f32> {
+    let refgrid=Vec.filled(x.len(),0.0f32)
+    let p=cols+2
+    if scatter {
+        for i in 0..x.len() {
+            let s=x[i]
+            if i%p>0 { s+=x[i-1] }
+            if i%p+1<p { s+=x[i+1] }
+            if i>=p { s+=x[i-p] }
+            refgrid[i]=s*calls.to_f32()
+        }
+        return move refgrid
+    }
+    for r in 1..rows+1 {
+        for c in 1..cols+1 {
+            let i=r*p+c
+            let value=x[i]
+            refgrid[i]+=value
+            if c>1 { refgrid[i-1]+=value }
+            if c<cols { refgrid[i+1]+=value }
+            if r>1 { refgrid[i-p]+=value }
+        }
+    }
+    move refgrid
+}
+
+pub fn step(kind:str,x:[f32],mut y:[f32],rows:u64,cols:u64) needs { std.tasks.Tasks } {
+    if kind=="plain" { grid.plain(x,mut y,rows,cols) }
+    else if kind=="split" { grid.split(x,mut y,rows,cols) }
+    else if kind=="tiled" { grid.tiled(x,mut y,rows,cols,32,128,[]) }
+    else if kind=="parallel" { grid.parallel(x,mut y,rows,cols) }
+    else if kind=="parallel_add" { grid.parallel_scatter(x,mut y,rows,cols) }
+    else { assert kind=="scatter"; grid.scatter(x,mut y,rows,cols) }
+}
+
+test "all cells, halo, tails, repeated accumulation and overwrite" {
+    provide { std.tasks.PoolTasks } {
+        for rows in [1u64,2,3,8,33] {
+            for cols in [1u64,2,5,6,7,32,129] {
+                let x=input(rows,cols)
+                for kind in ["plain","split","tiled","parallel","scatter","parallel_add"] {
+                    let y=Vec.filled(x.len(),0.0f32)
+                    for count in 1u64..4 {
+                        step(kind,x,mut y,rows,cols)
+                        assert y==oracle(x,rows,cols,kind=="scatter" || kind=="parallel_add",count)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "8x8 mask skips inactive destinations and includes active neighbors" {
+    let x=input(11,17)
+    let mask=[1u8,1,0,0,1,1]
+    for r in 0u64..11 {
+        for c in 0u64..17 {
+            if mask[r/8*3+c/8]==0 { x[(r+1)*19+c+1]=0.0 }
+        }
+    }
+    let expected=oracle(x,11,17,false,1)
+    let y=Vec.filled(x.len(),0.0f32)
+    grid.tiled(x,mut y,11,17,8,8,mask)
+    for r in 0u64..11 {
+        for c in 0u64..17 {
+            let i=(r+1)*19+c+1
+            if mask[r/8*3+c/8]==0 { assert y[i]==0.0 }
+            else { assert y[i]==expected[i] }
+        }
+    }
+}
+
+test "scatter adds to existing values and does not clip edges" {
+    let x=Vec.filled(9,0.0f32)
+    x[4]=2.0
+    let y=Vec.filled(9,1.0f32)
+    grid.scatter(x,mut y,1,1)
+    assert y==[1.0f32,1.0,1.0,3.0,3.0,3.0,1.0,3.0,1.0]
+}

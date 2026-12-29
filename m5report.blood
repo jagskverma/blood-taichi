@@ -1,0 +1,175 @@
+namespace report
+
+// A row is keyed by operation and batch length as well as grid size.
+// Capture one observation per trial before sorting for marginal summaries.
+priv fn measurements(lines:[str],rows:u64,cols:u64,op:str,steps:u64,name:str) -> Vec<Vec<u64>> {
+    let slots=if rows>=4096 || rows==2161 { 4u64 } else { 2u64 }
+    series(lines,rows,cols,op,steps,name,slots,8)
+}
+
+priv fn series(lines:[str],rows:u64,cols:u64,op:str,steps:u64,name:str,slots:u64,trials:u64) -> Vec<Vec<u64>> {
+    let samples:Vec<Vec<u64>> = Vec.filled(21,[])
+    let visits=Vec.filled(slots,0u64)
+    for i in 1..lines.len() {
+        if lines[i]=="" { continue }
+        let f=std.text.split(lines[i],",")
+        assert f.len()==21
+        if num(f[0])!=rows || num(f[1])!=cols || f[4]!=op || f[5]!=name || num(f[7])!=steps { continue }
+        assert num(f[2])==samples[17].len()
+        assert num(f[3])<slots
+        visits[num(f[3])]+=1
+        assert num(f[6])==(if name=="cpu" || name=="ti_cpu" { 10u64 } else { 1u64 })
+        assert num(f[8])==steps*2 && num(f[9])==(rows+2)*(cols+2)
+        assert num(f[17])>0 && num(f[18])>0 && num(f[20])>0
+        for col in 10u64..21 { samples[col].push(num(f[col])) }
+    }
+    for i in 0..slots { assert visits[i]==trials/slots }
+    assert samples[17].len()==trials
+    move samples
+}
+
+priv fn summary(a:[u64]) -> f64 {
+    let b:Vec<u64> = []
+    for v in a { b.push(v) }
+    b.sort()
+    median(b)
+}
+
+priv fn paired(refs:[u64],times:[u64]) -> (f64,f64,f64) {
+    let values:Vec<u64> = []
+    for i in 0..times.len() { values.push(refs[i]*1000000/times[i]) }
+    values.sort()
+    ((values[1]+values[2]).to_f64()/2000000.0,median(values)/1000000.0,
+        (values[5]+values[6]).to_f64()/2000000.0)
+}
+
+test "pair by trial before sorting either time series" {
+    let (lo,mid,hi)=paired([1u64,2,1,2,1,2,1,2],[2u64,1,2,1,2,1,2,1])
+    assert lo==0.5 && mid==1.25 && hi==2.0
+}
+
+priv fn chart_x(ratio:f64,detail:bool) -> u64 {
+    if detail {
+        let bounded=if ratio<0.75 { 0.75f64 } else if ratio>1.25 { 1.25f64 } else { ratio }
+        return (587.0+(bounded-1.0)*1080.0).to_u64()
+    }
+    // Logarithmic spacing puts reciprocal gains and losses equally far from parity.
+    (587.0+ratio.log2()*135.0).to_u64()
+}
+
+priv fn chart_head(label:str,height:u64,detail:bool,pairs:str) -> std.text.Builder {
+    let svg=std.text.Builder.new()
+    let column=if detail { "Kernel" } else { "Operation" }
+    svg.push_str("<svg xmlns='http://www.w3.org/2000/svg' width='1060' height='$height' viewBox='0 0 1060 $height' font-family='Helvetica Neue,Arial,sans-serif' font-size='15' fill='#173341'><rect width='1060' height='$height' fill='#f6f8fa'/>")
+    svg.push_str("<text x='26' y='37' font-size='23' font-weight='bold'>$label</text><text x='26' y='64'>Taichi time ÷ Blood time   ·   Median and middle 50% of $pairs pairs   ·   Above 1× favors Blood</text>")
+    let ticks=if detail { [0.8f64,0.9,1.0,1.1,1.2] } else { [0.25f64,0.5,1.0,2.0,4.0] }
+    for v in ticks {
+        let x=chart_x(v,detail)
+        let color=if v==1.0 { "#8596a2" } else { "#d9e1e6" }
+        svg.push_str("<text x='$x' y='103' text-anchor='middle'>${fixed(v)}×</text><path d='M$x 115V${height-19}' stroke='$color'/>")
+    }
+    svg.push_str("<text x='26' y='103' font-weight='bold'>Grid · calls</text><text x='202' y='103' font-weight='bold'>$column</text><text x='918' y='103' font-weight='bold'>Speedup</text>")
+    svg
+}
+
+priv fn chart_point(mut svg:std.text.Builder,y:u64,label:str,op:str,lo:f64,mid:f64,hi:f64,detail:bool) {
+    let color=if mid>=1.0 { "#007568" } else { "#b7451d" }
+    svg.push_str("<text x='26' y='${y+5}'>$label</text><text x='202' y='${y+5}'>$op</text>")
+    svg.push_str("<path d='M${chart_x(lo,detail)} $y H${chart_x(hi,detail)}' stroke='$color' stroke-width='5' stroke-linecap='round'/><circle cx='${chart_x(mid,detail)}' cy='$y' r='6' fill='$color' stroke='white' stroke-width='1.5'/><text x='918' y='${y+5}' fill='$color' font-weight='bold'>${fixed(mid)}×</text>")
+}
+
+priv fn case_row(lines:[str],rows:u64,cols:u64,op:str,steps:u64,device:str,
+                 mut table:std.text.Builder,mut phases:std.text.Builder,
+                 mut memory:std.text.Builder,mut svg:std.text.Builder,index:u64) {
+    let ti=measurements(lines,rows,cols,op,steps,"ti_$device")
+    let native=measurements(lines,rows,cols,op,steps,device)
+    let (lo,mid,hi)=paired(ti[17],native[17])
+    let grid="$rows × $cols · $steps"
+    let key="| $grid | $op |"
+    let a=summary(ti[17])/steps.to_f64()
+    let b=summary(native[17])/steps.to_f64()
+    let cells=(rows*cols).to_f64()
+    let bytes=if op=="gather" { 20.0f64 } else { 36.0f64 }
+    table.push_str("$key ${fixed(a/1000.0)} | ${fixed(b/1000.0)} | ${fixed(mid)}× [${fixed(lo)}–${fixed(hi)}] | ${fixed(cells/a)} / ${fixed(cells/b)} | ${fixed(bytes*cells/a)} / ${fixed(bytes*cells/b)} |\n")
+    chart_point(mut svg,135+index*34,grid,op,lo,mid,hi,false)
+    memory.push_str(key)
+    for c in [18u64,20] {
+        let base=summary(ti[c])
+        let port=summary(native[c])
+        memory.push_str(" ${fixed(base/1048576.0)} / ${fixed(port/1048576.0)} | ${fixed(100.0*(1.0-port/base))}% |")
+    }
+    memory.push_str("\n")
+    for name in ["Taichi","Blood"] {
+        phases.push_str("$key $name |")
+        for col in [11u64,12,13,14,15,16,17,19,10] {
+            let value=if name=="Taichi" { summary(ti[col]) } else { summary(native[col]) }
+            phases.push_str(" ${fixed(value/1000000.0)} |")
+        }
+        phases.push_str("\n")
+    }
+}
+
+priv fn m5_report() needs { std.sys.Host } fails { std.sys.IoError } {
+    let lines=std.text.split(std.sys.Fs.read_text("results/m5/samples.csv") ?? "","\n")
+    assert lines.len()==322
+    let table=std.text.Builder.new()
+    let memory=std.text.Builder.new()
+    let phases=std.text.Builder.new()
+    table.push_str("# Apple M5 measurements\n\n[Interpretation and protocol](../../M5.md) · [Raw samples](samples.csv) · [Memory](memory.md) · [Startup and transfers](phases.md)\n\n")
+    table.push_str("Median warm times in µs per call. Speedups are median paired ratios [Q1–Q3]. Rate columns give Taichi / Blood. Bandwidth counts logical reads and writes at 20 B per gather and 36 B per scatter.\n")
+    memory.push_str("# Peak process memory\n\nMiB in Taichi / Blood order. Each reduction compares the two median peaks. Negative values mean Blood used more. The two measures overlap. See [measurement scope](../../M5.md).\n")
+    phases.push_str("# Worker phase medians\n\nMilliseconds per process. Setup includes upload where required. The first call includes any lazy compilation. Export includes readback and file output. Total includes startup and shutdown. Independent medians need not sum.\n")
+    for device in ["metal","cpu"] {
+        let gpu=device=="metal"
+        let label=if gpu { "Metal · 10 GPU cores" } else { "CPU · 10 workers" }
+        let title="\n## $label\n\n"
+        let count=if gpu { 14u64 } else { 6u64 }
+        let svg=chart_head(label,136+34*count,false,"eight")
+        table.push_str("$title![Paired speedups]($device.svg)\n\n")
+        table.push_str("| Grid · calls | Operation | Taichi µs | Blood µs | Speedup | Gcell/s | GB/s |\n|:--|:--|--:|--:|--:|--:|--:|\n")
+        memory.push_str("$title| Grid · calls | Operation | RSS | RSS reduction | Footprint | Footprint reduction |\n|:--|:--|--:|--:|--:|--:|\n")
+        phases.push_str("$title| Grid · calls | Operation | Worker | Imports | Init | Read | Setup | First | Rest warm | Timed batch | Export | Total |\n|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n")
+        let index=0u64
+        for rows in [32u64,128,512,2048,4096,8192] {
+            if !gpu && rows<4096 { continue }
+            for op in ["gather","scatter"] {
+                let steps=if rows<=512 { 100u64 } else { 10u64 }
+                case_row(lines,rows,rows*2,op,steps,device,mut table,mut phases,mut memory,mut svg,index)
+                index+=1
+            }
+        }
+        case_row(lines,2161,3841,"scatter",100,device,mut table,mut phases,mut memory,mut svg,index)
+        case_row(lines,4096,8192,"gather",100,device,mut table,mut phases,mut memory,mut svg,index+1)
+        assert index+2==count
+        svg.push_str("</svg>")
+        std.sys.Fs.write_atomic("results/m5/$device.svg",svg.view_of())?
+    }
+    std.sys.Fs.write_atomic("results/m5/tables.md",table.view_of())?
+    std.sys.Fs.write_atomic("results/m5/memory.md",memory.view_of())?
+    std.sys.Fs.write_atomic("results/m5/phases.md",phases.view_of())?
+}
+
+priv fn tuning_report() needs { std.sys.Host } fails { std.sys.IoError } {
+    let lines=std.text.split(std.sys.Fs.read_text("results/m5/tuning.csv") ?? "","\n")
+    assert lines.len()==66
+    let page=std.text.Builder.new()
+    page.push_str("# Metal gather follow-up\n\nEight new trials per method, interleaved on each grid. Times are median µs per step. Speedups are paired Taichi time divided by native time [Q1–Q3]. Group dimensions are threads, with columns first. [Raw trials](tuning.csv) · [Protocol](../../M5.md)\n\n")
+    page.push_str("| Grid · calls | Method | Group | Cells per thread | µs | Gcell/s | Logical GB/s | Speedup | RSS MiB | Footprint MiB |\n|:--|:--|:--|--:|--:|--:|--:|--:|--:|--:|\n")
+    for rows in [4096u64,8192] {
+        let cols=2*rows
+        let steps=if rows==4096 { 100u64 } else { 10u64 }
+        let ti=measurements(lines,rows,cols,"gather",steps,"ti_metal")
+        for method in ["ti_metal","metal","row","gather4"] {
+            let a=measurements(lines,rows,cols,"gather",steps,method)
+            let time=summary(a[17])/steps.to_f64()
+            let rate=(rows*cols).to_f64()/time
+            let (lo,mid,hi)=paired(ti[17],a[17])
+            let label=if method=="ti_metal" { "Taichi | auto | auto" }
+                else if method=="metal" { "Blood | 32 × 8 | 1" }
+                else if method=="row" { "Blood | 256 × 1 | 1" }
+                else { "Blood | 256 × 1 | 4" }
+            page.push_str("| $rows × $cols · $steps | $label | ${fixed(time/1000.0)} | ${fixed(rate)} | ${fixed(rate*20.0)} | ${fixed(mid)}× [${fixed(lo)}–${fixed(hi)}] | ${fixed(summary(a[18])/1048576.0)} | ${fixed(summary(a[20])/1048576.0)} |\n")
+        }
+    }
+    std.sys.Fs.write_atomic("results/m5/tuning.md",page.view_of())?
+}

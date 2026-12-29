@@ -1,0 +1,7 @@
+atDown 4
+atSides 4
+_Z8verticalILj2EEvPU9MTLdeviceKfPU9MTLdeviceN5metal7_atomicIfvEEDv4_jDv2_j 8
+_Z8verticalILj4EEvPU9MTLdeviceKfPU9MTLdeviceN5metal7_atomicIfvEEDv4_jDv2_j 8
+atStride 4
+scatter 4
+padScatter 4

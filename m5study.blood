@@ -1,0 +1,139 @@
+namespace lab
+
+// Each backend alternates which implementation runs first. For four-way
+// comparisons each pair also exchanges first/last halves every two trials.
+priv fn scenario(rows:u64,cols:u64,op:str,batch:u64,four_way:bool,timed:bool,
+                 mut log:std.text.Builder)
+    needs { std.sys.Host,IO } fails { std.sys.IoError } {
+    let tuning=op=="tune"
+    let operation=if tuning { "gather" } else { op }
+    let mode=if timed { "stress" } else { "preflight" }
+    let steps=if timed { batch } else { 3u64 }
+    let calls=if timed { 2*steps } else { steps }
+    assert calls<=200
+    let x=verify.input(rows,cols)
+    save("build/input.bin",x)
+    let refgrid=verify.oracle(x,rows,cols,op=="scatter",calls)
+    let y=Vec.filled(x.len(),0.0f32)
+    let rounds=if timed { 8u64 } else { 1u64 }
+    let width=if four_way { 4u64 } else { 2u64 }
+    let methods=if tuning { ["ti_metal","metal","row","gather4"] }
+        else { ["ti_metal","metal","ti_cpu","cpu"] }
+    for trial in 0..rounds {
+        std.sys.Stdio.eprintln("$mode $rows × $cols   $op × $steps   round ${trial+1}")
+        for pos in 0..width {
+            let slot=(pos/2*2+2*(trial/2%2))%width+(pos+trial)%2
+            let name=methods[slot]
+            let threads=if tuning || slot<2 { 1u64 } else { 10u64 }
+            let kind=if op=="gather" { "parallel" } else { "parallel_add" }
+            let shader=if tuning && slot>=2 { name } else { operation }
+            let total=if slot==0 || (!tuning && slot==2) {
+                let gpu=if slot==0 { "1" } else { "0" }
+                invoke(".venv/bin/python",["comparison/adapter.py",mode.clone(),operation.clone(),
+                    "$rows","$cols","$threads","$steps",gpu.clone()])?
+            } else if slot==1 || tuning {
+                invoke("/usr/bin/env",["BLOOD_THREADS=1","./build/lab","metal-worker",
+                    shader.clone(),"$rows","$cols","$steps",mode.clone()])?
+            } else {
+                invoke("/usr/bin/env",["BLOOD_THREADS=10","./build/lab","worker",
+                    kind.clone(),"$rows","$cols","$steps","10",mode.clone()])?
+            }
+            let stats=std.sys.Fs.read_text("build/stats") ?? ""
+            let peak=std.num.parse_u64(std.sys.Fs.read_text("build/footprint") ?? "") ?? 0u64
+            assert std.text.split(stats,",").len()==9 && peak>0
+            load("build/output.bin",mut y)
+            for i in 0..y.len() {
+                if y[i]!=refgrid[i] {
+                    std.sys.Stdio.eprintln("$name [$i] expected ${refgrid[i]} got ${y[i]}")
+                    assert false
+                }
+            }
+            log.push_str("$rows,$cols,$trial,$pos,$operation,$name,$threads,$steps,$calls,${y.len()},$total,$stats,$peak\n")
+        }
+        let file=if tuning {
+            if timed { "tuning" } else { "tuning-checks" }
+        } else if timed { "samples" } else { "checks" }
+        std.sys.Fs.write_atomic("results/m5/$file.csv",log.view_of())?
+    }
+}
+
+priv fn compare_m5(timed:bool,tuning:bool) needs { std.sys.Host,IO } fails { std.sys.IoError } {
+    let log=std.text.Builder.new()
+    log.push_str("rows,cols,trial,position,operation,method,host_threads,steps_per_batch,total_calls,verified_cells,process_ns,imports_ns,init_ns,read_ns,setup_ns,first_ns,rest_warm_ns,timed_ns,peak_bytes,export_ns,peak_footprint_bytes\n")
+    if tuning {
+        if !timed {
+            for shape in [(1u64,1u64),(1,9),(7,1),(17,30),(35,131)] {
+                let (rows,cols)=shape
+                scenario(rows,cols,"tune",3,true,false,mut log)?
+            }
+        }
+        scenario(4096,8192,"tune",100,true,timed,mut log)?
+        scenario(8192,16384,"tune",10,true,timed,mut log)?
+        return
+    }
+    if !timed {
+        for shape in [(1u64,1u64),(1,9),(7,1),(2,2),(3,5),(17,31),(35,131)] {
+            let (rows,cols)=shape
+            for op in ["gather","scatter"] {
+                scenario(rows,cols,op,3,true,false,mut log)?
+            }
+        }
+    }
+    for rows in [32u64,128,512,2048,4096,8192] {
+        let steps=if rows<=512 { 100u64 } else { 10u64 }
+        for op in ["gather","scatter"] {
+            scenario(rows,2*rows,op,steps,rows>=4096,timed,mut log)?
+        }
+    }
+    // Sustained launches. 200 scatter calls remain exact with our seed.
+    scenario(2161,3841,"scatter",100,true,timed,mut log)?
+    if timed { scenario(4096,8192,"gather",100,true,true,mut log)? }
+}
+
+// Standalone smoke test with no Python, input files or result directories.
+priv fn smoke() needs { std.sys.Host,m5.Driver } {
+    let x=verify.input(35,131)
+    let y=Vec.filled(x.len(),0.0f32)
+    for label in ["gather","scatter","row","gather4"] {
+        let .Some(engine)=m5.open(35,131,label) else {
+            std.sys.Stdio.eprintln("Metal setup failed for $label")
+            assert false
+            return
+        }
+        m5.prepare(engine,x)
+        assert m5.batch(engine,3)
+        m5.read(engine,mut y)
+        m5.close(engine)
+        assert y==verify.oracle(x,35,131,label=="scatter",3)
+        std.sys.Stdio.eprintln("$label passed · 35 × 131 · three calls")
+    }
+}
+
+// Compare with a forward scatter, including signed data and nonzero halo
+// sentinels. Only interior inputs may contribute. Split the calls across
+// batches to check retained sums as well as within-batch ordering.
+priv fn scatter_smoke(direct:bool) needs { std.sys.Host,m5.Driver } {
+    let labels=if direct { m5.direct_kinds() } else { m5.scatter_kinds() }
+    for shape in [(1u64,1u64),(1,8),(9,1),(4,4),(6,7),(9,15),(19,32),(35,131)] {
+        let (rows,cols)=shape
+        let x=verify.input(rows,cols)
+        for i in 0..x.len() { x[i]-=0.5 }
+        let gold=Vec.filled(x.len(),0.0f32)
+        for call in 0u64..7 { grid.scatter(x,mut gold,rows,cols) }
+        let y=Vec.filled(x.len(),0.0f32)
+        for label in labels {
+            let .Some(e)=m5.open(rows,cols,label) else {
+                std.sys.Stdio.eprintln("Metal setup failed for $label")
+                assert false
+                return
+            }
+            m5.prepare(e,x)
+            assert m5.batch(e,2)
+            assert m5.batch(e,5)
+            m5.read(e,mut y)
+            m5.close(e)
+            assert y==gold
+        }
+        std.sys.Stdio.eprintln("${labels.len()} scatter kernels passed · $rows × $cols · seven calls")
+    }
+}

@@ -1,0 +1,37 @@
+Tue Dec 29 05:14:21 UTC 2026
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+arm64
+blood 0.0.25 (store vintage #e480e909)
+uv 0.11.3 (45da18ac3 2026-04-01 aarch64-apple-darwin)
+Python 3.11.15
+colorama==0.4.6
+dill==0.4.1
+markdown-it-py==4.4.0
+mdurl==0.1.2
+numpy==1.26.4
+pygments==2.21.1
+rich==15.0.0
+taichi==1.7.4
+ok: built demo.main -> build/stencil
+real 13.42
+user 2.96
+sys 1.32
+ok: built lab.main -> build/lab
+real 17.86
+user 4.13
+sys 1.55
+ok: built report.main -> build/report
+real 12.88
+user 3.02
+sys 1.37
+
+Apple M5 · 24 GiB · 10 CPU cores (4 performance, 6 efficiency)
+sysctl hw.l1dcachesize 65536 and hw.l2cachesize 6291456 (generic values)
+Taichi runtime 1.7.4 b4b956fd, LLVM 15.0.7, arch arm64, fast_math=False, offline_cache=False
+Blood --release --opt 3, BLOOD_THREADS=1 or 4 in workers
+Build times above use /usr/bin/time -p in order with one fresh project database.
+OS, toolchain and filesystem caches may be warm.
+Final verification · 3 Blood tests passed, 96 matched validations, 320 timed samples.
+The standalone demo ran in an empty environment. Its only dynamic dependency was /usr/lib/libSystem.B.dylib.

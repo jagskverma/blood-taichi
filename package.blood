@@ -1,0 +1,19 @@
+Package {
+    name: "stencil"
+    entry: "lab.main"
+    caps: [.Net, .Random, .Tty, .Clock, .Fs, .Scheduler, .Process, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "getrusage","fopen","fread","fwrite",
+            "fclose","proc_pid_rusage","getpid","MTLCreateSystemDefaultDevice",
+            "objc_autoreleasePoolPush","objc_autoreleasePoolPop","NSString","stringWithUTF8String:",
+            "MTLCompileOptions","new","setMathMode:","newLibraryWithSource:options:error:",
+            "newFunctionWithName:","newComputePipelineStateWithFunction:error:","newCommandQueue","newBufferWithLength:options:",
+            "contents","commandBuffer","computeCommandEncoder","setComputePipelineState:",
+            "setBuffer:offset:atIndex:","setBytes:length:atIndex:","dispatchThreads:threadsPerThreadgroup:","endEncoding",
+            "commit","waitUntilCompleted","status","release",
+            "memset","memcpy"
+        ]
+        macos: Link { frameworks: ["Foundation","Metal"] }
+    }
+}

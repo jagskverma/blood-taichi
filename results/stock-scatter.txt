@@ -1,0 +1,7 @@
+[Taichi] version 1.7.4, llvm 15.0.7, commit b4b956fd, osx, python 3.11.15
+[Taichi] Starting on arch=arm64
+Expected bounds failure scatter
+(kernel=stencil_2d_field_c80_0) Accessing field (S2place<f32>) of size (32, 64) with indices (0, -1)
+File "comparison/upstream/benchmarks/microbenchmarks/stencil2d.py", line 29, in stencil_2d_field:
+                    y[I + ti.Vector(offset)] += x[I]
+                    ^^^^^^^^^^^^^^^^^^^^^^^^

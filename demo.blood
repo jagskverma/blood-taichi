@@ -1,0 +1,18 @@
+namespace demo
+
+pub fn main() needs { std.sys.Host } {
+    let rows=4u64
+    let cols=6u64
+    let x=Vec.filled(grid.length(rows,cols),0.0f32)
+    let y=x.clone()
+    x[2*(cols+2)+3]=1.0
+    provide { std.tasks.PoolTasks } {
+        grid.parallel(x,mut y,rows,cols)
+    }
+    std.sys.Stdio.eprintln("Gather from a unit impulse at row 2, column 3 (one-based)")
+    for r in 1..rows+1 {
+        let line=std.text.Builder.new()
+        for c in 1..cols+1 { line.push_str(" ${y[r*(cols+2)+c]}") }
+        std.sys.Stdio.eprintln(line.finish())
+    }
+}

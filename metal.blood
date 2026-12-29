@@ -1,0 +1,188 @@
+namespace m5
+
+@repr(transparent) @derive(Copy)
+pub struct Obj { priv raw:u64 }
+@repr(C) @derive(Copy)
+pub struct Size { w:u64,h:u64,d:u64 }
+
+// Only platform selectors and C API symbols cross this boundary.
+pub extern service Driver {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+    fn pool() -> u64 = "objc_autoreleasePoolPush";
+    fn drain(p:u64) = "objc_autoreleasePoolPop";
+    @objc_class("NSString") fn string_class() -> Obj;
+    @objc("stringWithUTF8String:") fn string(cls:Obj,@ptr bytes:[u8]) -> Obj;
+    @objc_class("MTLCompileOptions") fn options() -> Obj;
+    @objc("new") fn new_opts(cls:Obj) -> Obj;
+    @objc("setMathMode:") fn safe(o:Obj,value:u64);
+    @objc("newLibraryWithSource:options:error:") fn library(device:Obj,source:Obj,opts:Obj,error:u64) -> Option<Obj>;
+    @objc("newFunctionWithName:") fn function(lib:Obj,name:Obj) -> Option<Obj>;
+    @objc("newComputePipelineStateWithFunction:error:") fn pipeline(device:Obj,f:Obj,error:u64) -> Option<Obj>;
+    @objc("newCommandQueue") fn queue(device:Obj) -> Option<Obj>;
+    @objc("newBufferWithLength:options:") fn buffer(device:Obj,size:u64,mode:u64) -> Option<Obj>;
+    @objc("contents") fn data(buf:Obj) -> u64;
+    @objc("commandBuffer") fn command(q:Obj) -> Option<Obj>;
+    @objc("computeCommandEncoder") fn encoder(cmd:Obj) -> Option<Obj>;
+    @objc("setComputePipelineState:") fn use_pipeline(enc:Obj,pipeline:Obj);
+    @objc("setBuffer:offset:atIndex:") fn bind(enc:Obj,buf:Obj,offset:u64,index:u64);
+    @objc("setBytes:length:atIndex:") fn params(enc:Obj,@ptr v:[u32],len:u64,index:u64);
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(enc:Obj,move total:Size,move group:Size);
+    @objc("endEncoding") fn end(enc:Obj);
+    @objc("commit") fn commit(cmd:Obj);
+    @objc("waitUntilCompleted") fn wait(cmd:Obj);
+    @objc("status") fn status(cmd:Obj) -> u64;
+    @objc("release") fn release(obj:Obj);
+    fn zero(dest:u64,value:i32,len:u64) -> u64 = "memset";
+    fn upload(dest:u64,@ptr src:[f32],len:u64) -> u64 = "memcpy";
+    fn download(@ptr mut dest:[f32],src:u64,len:u64) -> u64 = "memcpy";
+}
+
+pub struct Engine {
+    device:Obj
+    queue:Obj
+    pipeline:Obj
+    input:Obj
+    output:Obj
+    rows:u64
+    cols:u64
+    lanes:u64
+    group_width:u64
+    group_height:u64
+    extra:u64
+    pitch:u64
+    dispatch_rows:u64
+}
+
+// Compile one pipeline per worker. Shared buffers stay resident across batches.
+pub fn open(rows:u64,cols:u64,op:str) -> Option<Engine> needs { Driver,std.sys.Fs } {
+    let fields=std.text.split(op,"_")
+    let variant=fields[0]
+    assert fields.len()==1 || fields.len()==3
+    let direct=variant.starts_with("at")
+    let stride=if variant=="atStride2" { 2u64 }
+        else if variant=="atStride4" || variant=="atCompact4" { 4u64 }
+        else if variant=="atStride16" { 16u64 } else { 0u64 }
+    let shader=if stride>0 { "atStride" }
+        else if variant=="atTightDown" { "atDown" }
+        else if variant=="atTightSides" { "atSides" }
+        else if variant=="row" { "gather" } else { variant }
+    let study=shader=="push4" || shader=="fold4" || shader=="foldTile" || shader=="owner" || shader=="owner4" || shader=="owner8"
+    let scalar=direct || shader=="gather" || shader=="scatter" || shader=="padScatter" || shader=="owner"
+    let stripe=if shader=="pair4" || shader=="atV2" { 2u64 } else if shader=="quad4" || shader=="foldTile" || shader=="atV4" { 4u64 }
+        else if shader=="tall4" { 8u64 } else { 1u64 }
+    let compact=variant=="atCompact4" || variant.starts_with("atTight")
+    let padded=(direct && !compact) || shader=="pad4" || shader=="pad8" || shader=="padScatter" || study
+    assert padded || scalar || stripe>1 || shader=="wide8" || shader=="aligned4" || shader=="gather4"
+    let lanes=if scalar { 1u64 } else if shader=="wide8" || shader=="pad8" || shader=="owner8" { 8u64 } else { 4u64 }
+    let extra=if shader=="aligned4" { 1u64 } else { 0u64 }
+    let group_width=if fields.len()==3 { std.num.parse_u64(fields[1]) ?? 0u64 }
+        else if scalar && variant!="row" { 32u64 } else { 256u64 }
+    let group_height=if fields.len()==3 { std.num.parse_u64(fields[2]) ?? 0u64 }
+        else { 256/group_width }
+    assert group_width>0 && group_height>0 && group_width*group_height<=1024
+    let pitch=if padded { (cols+64)/32*32 } else { cols+2 }
+    let count=(rows+2)*pitch
+    assert rows>0 && cols>0
+    assert count<4294967296
+    let pool=Driver.pool()
+    defer Driver.drain(pool)
+    let .Some(device)=Driver.device() else { return .None }
+    let file=if direct { "atomic.metal" } else if study { "scatter.metal" } else if padded { "aligned.metal" } else { "stencil.metal" }
+    let src=std.sys.Fs.read_text(file) ?? ""
+    let opts=Driver.new_opts(Driver.options())
+    defer Driver.release(opts)
+    Driver.safe(opts,0)
+    let cls=Driver.string_class()
+    let .Some(lib)=Driver.library(device,Driver.string(cls,"$src\0"),opts,0) else {
+        Driver.release(device)
+        return .None
+    }
+    defer Driver.release(lib)
+    let .Some(f)=Driver.function(lib,Driver.string(cls,"$shader\0")) else {
+        Driver.release(device)
+        return .None
+    }
+    defer Driver.release(f)
+    let .Some(pipeline)=Driver.pipeline(device,f,0) else {
+        Driver.release(device)
+        return .None
+    }
+    let .Some(queue)=Driver.queue(device) else {
+        Driver.release(pipeline)
+        Driver.release(device)
+        return .None
+    }
+    let .Some(input)=Driver.buffer(device,4*count,0) else {
+        Driver.release(queue)
+        Driver.release(pipeline)
+        Driver.release(device)
+        return .None
+    }
+    let .Some(output)=Driver.buffer(device,4*count,0) else {
+        Driver.release(input)
+        Driver.release(queue)
+        Driver.release(pipeline)
+        Driver.release(device)
+        return .None
+    }
+    let dispatch_rows=if stride>0 && rows>stride { stride } else { (rows+stripe-1)/stripe }
+    .Some(Engine { device,queue,pipeline,input,output,rows,cols,lanes,group_width,group_height,extra,pitch,dispatch_rows })
+}
+
+pub fn close(e:Engine) needs { Driver } {
+    Driver.release(e.output)
+    Driver.release(e.input)
+    Driver.release(e.pipeline)
+    Driver.release(e.queue)
+    Driver.release(e.device)
+}
+
+pub fn prepare(e:Engine,x:[f32]) needs { Driver } {
+    assert x.len()==grid.length(e.rows,e.cols)
+    let src=e.cols+2
+    let base=Driver.data(e.input)
+    if e.pitch==src {
+        let _=Driver.upload(base,x,4*x.len())
+    } else {
+        for r in 0..e.rows+2 {
+            let _=Driver.upload(base+4*(r*e.pitch+31),x[r*src..(r+1)*src],4*src)
+        }
+    }
+    let _=Driver.zero(Driver.data(e.output),0,4*e.pitch*(e.rows+2))
+}
+
+pub fn batch(e:Engine,steps:u64) -> bool needs { Driver } {
+    if steps==0 { return true }
+    let pool=Driver.pool()
+    defer Driver.drain(pool)
+    let .Some(cmd)=Driver.command(e.queue) else { return false }
+    let .Some(enc)=Driver.encoder(cmd) else { return false }
+    Driver.use_pipeline(enc,e.pipeline)
+    Driver.bind(enc,e.input,0,0)
+    Driver.bind(enc,e.output,0,1)
+    let origin=if e.pitch==e.cols+2 { 1u32 } else { 32u32 }
+    let p=[e.pitch.to_u32(),e.rows.to_u32(),e.cols.to_u32(),origin]
+    Driver.params(enc,p,16,2)
+    let width=(e.cols+e.lanes-1)/e.lanes+e.extra
+    let height=e.dispatch_rows
+    for i in 0..steps {
+        Driver.dispatch(enc,Size { w:width,h:height,d:1 },Size { w:e.group_width,h:e.group_height,d:1 })
+    }
+    Driver.end(enc)
+    Driver.commit(cmd)
+    Driver.wait(cmd)
+    Driver.status(cmd)==4
+}
+
+pub fn read(e:Engine,mut y:[f32]) needs { Driver } {
+    assert y.len()==grid.length(e.rows,e.cols)
+    let dst=e.cols+2
+    let base=Driver.data(e.output)
+    if e.pitch==dst {
+        let _=Driver.download(mut y,base,4*y.len())
+    } else {
+        for r in 0..e.rows+2 {
+            let _=Driver.download(mut y[r*dst..(r+1)*dst],base+4*(r*e.pitch+31),4*dst)
+        }
+    }
+}

@@ -1,0 +1,141 @@
+namespace grid
+
+// Row-major f32 fields. Row/column 0 and the last row/column are a halo.
+// Input halo = zero. Gather preserves the output halo. Scatter adds into it.
+pub fn length(rows:u64, cols:u64) -> u64 {
+    assert rows>0 && cols>0
+    (rows+2)*(cols+2)
+}
+
+priv fn check(x:[f32], y:[f32], rows:u64, cols:u64) {
+    assert x.len()==length(rows,cols) && y.len()==x.len()
+}
+
+pub fn plain(x:[f32], mut y:[f32], rows:u64, cols:u64) {
+    check(x,y,rows,cols)
+    let pitch=cols+2
+    for r in 1..rows+1 {
+        for c in 1..cols+1 {
+            let i=r*pitch+c
+            let s=x[i]
+            if c>1 { s+=x[i-1] }
+            if c<cols { s+=x[i+1] }
+            if r<rows { s+=x[i+pitch] }
+            y[i]=s
+        }
+    }
+}
+
+pub fn scatter(x:[f32], mut y:[f32], rows:u64, cols:u64) {
+    check(x,y,rows,cols)
+    let pitch=cols+2
+    for r in 1..rows+1 {
+        for c in 1..cols+1 {
+            let i=r*pitch+c
+            let v=x[i]
+            y[i]+=v
+            y[i-1]+=v
+            y[i+1]+=v
+            y[i+pitch]+=v
+        }
+    }
+}
+
+// The destination may be a disjoint band of rows. base is its offset in x.
+priv fn line(x:[f32], mut y:[f32], base:u64, pitch:u64, start:u64, end:u64) {
+    let i=start
+    while end-i>=4 {
+        let a=std.simd.f32x4.load_slice(x,i)
+        let b=std.simd.f32x4.load_slice(x,i-1)
+        let c=std.simd.f32x4.load_slice(x,i+1)
+        let d=std.simd.f32x4.load_slice(x,i+pitch)
+        std.simd.f32x4.store_slice(a+b+c+d,mut y,i-base)
+        i+=4
+    }
+    while i<end {
+        y[i-base]=x[i]+x[i-1]+x[i+1]+x[i+pitch]
+        i+=1
+    }
+}
+
+// Split off left/right endpoints and the bottom row. No branches per cell.
+priv fn band(x:[f32], mut y:[f32], base:u64, rows:u64, cols:u64) {
+    let p=cols+2
+    for local in 0..y.len()/p {
+        let r=local+base/p
+        if r==0 || r>rows { continue }
+        let i=r*p+1
+        let j=i+cols-1
+        if r==rows {
+            line(x,mut y,base,p,i,j+1)
+        } else {
+            y[i-base]=x[i]+x[i+1]+x[i+p]
+            if cols>1 {
+                line(x,mut y,base,p,i+1,j)
+                y[j-base]=x[j]+x[j-1]+x[j+p]
+            }
+        }
+    }
+}
+
+pub fn split(x:[f32], mut y:[f32], rows:u64, cols:u64) {
+    check(x,y,rows,cols)
+    band(x,mut y,0,rows,cols)
+}
+
+pub fn parallel(x:[f32], mut y:[f32], rows:u64, cols:u64) needs { std.tasks.Tasks } {
+    check(x,y,rows,cols)
+    let chunk=((rows+1)/std.tasks.Tasks.width()+1)*(cols+2)
+    std.tasks.par_for_chunks_mut(mut y,chunk,|index:u64, mut dst:[f32]| -> () {
+        band(x,mut dst,index*chunk,rows,cols)
+    })
+}
+
+// Empty mask = all tiles. Otherwise select destination tiles in row-major
+// order. Inactive input must already be zero. Inactive output is untouched.
+pub fn tiled(x:[f32], mut y:[f32], rows:u64, cols:u64, h:u64, w:u64, mask:[u8]) {
+    check(x,y,rows,cols)
+    assert h>0 && w>0
+    let p=cols+2
+    let ny=1+(rows-1)/h
+    let nx=1+(cols-1)/w
+    assert mask.len()==0 || mask.len()==ny*nx
+    for by in 0..ny {
+        for bx in 0..nx {
+            if mask.len()>0 && mask[by*nx+bx]==0 { continue }
+            let first=by*h
+            let left=bx*w
+            let last=if h<rows-first { first+h } else { rows }
+            let width=if w<cols-left { w } else { cols-left }
+            for row in first..last {
+                let i=(row+1)*p+left+1
+                line(x,mut y,0,p,i,i+width)
+            }
+        }
+    }
+}
+
+// Split source rows into odd/even passes. A source row touches only its own
+// output row and the one below, so the row pairs within a pass never overlap.
+pub fn parallel_scatter(x:[f32], mut y:[f32], rows:u64, cols:u64) needs { std.tasks.Tasks } {
+    check(x,y,rows,cols)
+    let p=cols+2
+    let stride=2*p*((rows/2)/std.tasks.Tasks.width()+1)
+    let end=y.len()
+    for phase in 1u64..3 {
+        let base=phase*p
+        std.tasks.par_for_chunks_mut(mut y[base..end],stride,|index:u64, mut dst:[f32]| -> () {
+            let origin=base+index*stride
+            for pair in 0..dst.len()/(2*p) {
+                let start=pair*2*p+1
+                for i in start..start+cols {
+                    let v=x[origin+i]
+                    dst[i]+=v
+                    dst[i-1]+=v
+                    dst[i+1]+=v
+                    dst[i+p]+=v
+                }
+            }
+        })
+    }
+}

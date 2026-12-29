@@ -1,0 +1,108 @@
+namespace lab
+
+// Development timings are for layout selection only. Keep the full matrix
+// and compare the winner with the prior gather4 in new, independent pairs.
+priv fn screen_grid(rows:u64,cols:u64,mut out:std.text.Builder)
+    needs { m5.Driver,std.sys.Host } {
+    let x=verify.input(rows,cols)
+    let expected=verify.oracle(x,rows,cols,false,1)
+    let y=Vec.filled(x.len(),0.0f32)
+    let kinds=["gather4","pair4","quad4","tall4","wide8","aligned4"]
+    let groups=["256_1","64_4","32_8","128_1","32_2","128_4"]
+    let small=rows<1024
+    let passes=if small { 1u64 } else { 3u64 }
+    let steps=if small { 1u64 } else if rows==4096 { 8u64 } else { 3u64 }
+    for pass in 0..passes {
+        std.sys.Stdio.eprintln("Layout check $rows × $cols · round ${pass+1}")
+        for j in 0..groups.len() {
+            for k in 0..kinds.len() {
+                let a=if pass==1 { kinds.len()-1-k } else { k }
+                let kind=kinds[(a+j+pass)%kinds.len()]
+                let group=groups[(j+2*pass)%groups.len()]
+                let name="${kind}_$group"
+                let .Some(e)=m5.open(rows,cols,name) else {
+                    std.sys.Stdio.eprintln("Pipeline creation failed for $name")
+                    assert false
+                    return
+                }
+                m5.prepare(e,x)
+                assert m5.batch(e,2)
+                let start=std.sys.Clock.now()
+                assert m5.batch(e,steps)
+                let elapsed=std.sys.Clock.now()-start
+                m5.read(e,mut y)
+                m5.close(e)
+                assert y==expected
+                out.push_str("$rows,$cols,$pass,$name,$steps,$elapsed,${y.len()}\n")
+            }
+        }
+    }
+}
+
+priv fn screen() needs { std.sys.Host,m5.Driver } fails { std.sys.IoError } {
+    let output=std.text.Builder.new()
+    output.push_str("rows,cols,trial,method,steps,timed_ns,verified_cells\n")
+    for shape in [(1u64,1u64),(1,9),(7,1),(17,30),(35,131),(4096,8192),(8192,16384)] {
+        let (rows,cols)=shape
+        screen_grid(rows,cols,mut output)
+        std.sys.Fs.write_atomic("results/quiet/search.csv",output.view_of())?
+    }
+}
+
+priv fn scatter_screen(resume:bool,direct:bool) needs { std.sys.Host,m5.Driver } fails { std.sys.IoError } {
+    let root=if direct { "results/atomic/search" } else { "results/scatter/search" }
+    let trace=std.text.Builder.new()
+    let out=std.text.Builder.new()
+    let kinds=if direct { m5.direct_kinds() } else { m5.scatter_kinds() }
+    let groups=if direct { m5.direct_groups() } else { m5.scatter_groups() }
+    let header="rows,cols,trial,method,steps,timed_ns,verified_cells\n"
+    let skip=0u64
+    if resume {
+        let prev=std.sys.Fs.read_text("$root/search.csv") ?? ""
+        assert prev.starts_with(header)
+        out.push_str(prev)
+        trace.push_str(std.sys.Fs.read_text("$root/load.csv") ?? "")
+        skip=std.text.split(prev,"\n").len()-2
+        assert skip%kinds.len()==0
+    } else {
+        trace.push_str("rows,cols,operation,steps,trial,attempt,utc,cpu_idle_pct,gpu_busy_pct,accepted\n")
+        out.push_str(header)
+    }
+    for shape in [(1u64,1u64),(1,9),(7,1),(2,2),(17,30),(35,131),(16,64),(8192,16384)] {
+        let (rows,cols)=shape
+        let big=rows==8192
+        let passes=if big { 3u64 } else { 1u64 }
+        let steps=if big { 5u64 } else { 1u64 }
+        let x=verify.input(rows,cols)
+        let expected=verify.oracle(x,rows,cols,true,steps+2)
+        let y=Vec.filled(x.len(),0.0f32)
+        for pass in 0..passes {
+            for j in 0..groups.len() {
+                if skip>0 { skip-=kinds.len(); continue }
+                let group=groups[(j+pass)%groups.len()]
+                if big { assert gate(root,"$rows,$cols,scatter,$steps,${pass*groups.len()+j}",mut trace,120)? }
+                std.sys.Stdio.eprintln("$rows × $cols · pass $pass · $group")
+                for k in 0..kinds.len() {
+                    let a=if pass==1 { kinds.len()-1-k } else { k }
+                    let kind=kinds[(a+j+3*pass)%kinds.len()]
+                    let name="${kind}_$group"
+                    let .Some(e)=m5.open(rows,cols,name) else {
+                        std.sys.Stdio.eprintln("Pipeline creation failed for $name")
+                        assert false
+                        return
+                    }
+                    m5.prepare(e,x)
+                    assert m5.batch(e,2)
+                    let start=std.sys.Clock.now()
+                    assert m5.batch(e,steps)
+                    let elapsed=std.sys.Clock.now()-start
+                    m5.read(e,mut y)
+                    m5.close(e)
+                    assert y==expected
+                    out.push_str("$rows,$cols,$pass,$name,$steps,$elapsed,${y.len()}\n")
+                }
+                std.sys.Fs.write_atomic("$root/search.csv",out.view_of())?
+            }
+        }
+    }
+}

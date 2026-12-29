@@ -1,0 +1,106 @@
+namespace lab
+
+// Darwin reports ru_maxrss in bytes. This FFI is confined to the lab.
+priv extern service IO {
+    fn pid() -> i32 = "getpid";
+    fn info(pid:i32,version:i32,@ptr mut buf:[u64]) -> i32 = "proc_pid_rusage";
+    fn usage(who:i32,@ptr mut buf:[i64]) -> i32 = "getrusage";
+    fn open(@ptr path:[u8],@ptr mode:[u8]) -> u64 = "fopen";
+    fn read(@ptr mut buf:[f32],size:u64,count:u64,file:u64) -> u64 = "fread";
+    fn write(@ptr buf:[f32],size:u64,count:u64,file:u64) -> u64 = "fwrite";
+    fn close(file:u64) -> i32 = "fclose";
+}
+
+priv fn save(path:str,a:[f32]) needs { IO } {
+    let file=IO.open("$path\0","wb\0")
+    assert file!=0
+    assert IO.write(a,4,a.len(),file)==a.len()
+    assert IO.close(file)==0
+}
+
+priv fn load(path:str,mut a:[f32]) needs { IO } {
+    let file=IO.open("$path\0","rb\0")
+    assert file!=0
+    assert IO.read(mut a,4,a.len(),file)==a.len()
+    assert IO.close(file)==0
+}
+
+priv fn arg(i:u64) -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(std.sys.Env.arg(i) ?? "") ?? 0u64
+}
+
+priv fn worker(start:u64) needs { std.sys.Host,IO,std.tasks.Tasks } fails { std.sys.IoError } {
+    let kind=std.sys.Env.arg(1) ?? ""
+    let rows=arg(2)
+    let cols=arg(3)
+    let steps=arg(4)
+    assert std.tasks.Tasks.width()==arg(5)
+    let mode=std.sys.Env.arg(6) ?? ""
+    let timed=mode=="bench" || mode=="stress"
+    let ready=std.sys.Clock.now()
+    let x=Vec.filled(grid.length(rows,cols),0.0f32)
+    load("build/input.bin",mut x)
+    let loaded=std.sys.Clock.now()
+    let y=Vec.filled(x.len(),0.0f32)
+    let prepared=std.sys.Clock.now()
+    verify.step(kind,x,mut y,rows,cols)
+    let first=std.sys.Clock.now()
+    for i in 1..steps { verify.step(kind,x,mut y,rows,cols) }
+    let warm=std.sys.Clock.now()
+    if timed {
+        for i in 0..steps { verify.step(kind,x,mut y,rows,cols) }
+    }
+    let end=std.sys.Clock.now()
+    let buf:[i64;32]=[0;32]
+    assert IO.usage(0,mut buf)==0
+    let footprint=peak_footprint()
+    save("build/output.bin",y)
+    let exported=std.sys.Clock.now()
+    let stats="0,${ready-start},${loaded-ready},${prepared-loaded},${first-prepared},${warm-first},${end-warm},${buf[4]},${exported-end}"
+    std.sys.Fs.write_atomic("build/stats",stats)?
+    if mode=="stress" || mode=="preflight" { std.sys.Fs.write_atomic("build/footprint","$footprint")? }
+}
+
+// rusage_info_v6 starts with a 16-byte UUID. Word 30 is the lifetime
+// maximum physical footprint, sampled before output readback on both paths.
+priv fn peak_footprint() -> u64 needs { IO } {
+    let info:[u64;64]=[0;64]
+    assert IO.info(IO.pid(),6,mut info)==0
+    return info[30]
+}
+
+priv fn metal_worker(start:u64) needs { std.sys.Host,IO,m5.Driver } fails { std.sys.IoError } {
+    let op=std.sys.Env.arg(1) ?? ""
+    let rows=arg(2)
+    let cols=arg(3)
+    let steps=arg(4)
+    let timed=(std.sys.Env.arg(5) ?? "")=="stress"
+    assert steps>0
+    let .Some(engine)=m5.open(rows,cols,op) else {
+        std.sys.Stdio.eprintln("Metal setup failed. Check GPU access and stencil.metal.")
+        assert false
+        return
+    }
+    defer m5.close(engine)
+    let ready=std.sys.Clock.now()
+    let staging=Vec.filled(grid.length(rows,cols),0.0f32)
+    load("build/input.bin",mut staging)
+    let loaded=std.sys.Clock.now()
+    m5.prepare(engine,staging)
+    let prepared=std.sys.Clock.now()
+    assert m5.batch(engine,1)
+    let first=std.sys.Clock.now()
+    assert m5.batch(engine,steps-1)
+    let warm=std.sys.Clock.now()
+    if timed { assert m5.batch(engine,steps) }
+    let end=std.sys.Clock.now()
+    let buf:[i64;32]=[0;32]
+    assert IO.usage(0,mut buf)==0
+    let footprint=peak_footprint()
+    m5.read(engine,mut staging)
+    save("build/output.bin",staging)
+    let exported=std.sys.Clock.now()
+    let stats="0,${ready-start},${loaded-ready},${prepared-loaded},${first-prepared},${warm-first},${end-warm},${buf[4]},${exported-end}"
+    std.sys.Fs.write_atomic("build/stats",stats)?
+    std.sys.Fs.write_atomic("build/footprint","$footprint")?
+}

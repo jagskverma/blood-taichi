@@ -1,0 +1,19 @@
+Tue Dec 29 05:52:06 UTC 2026
+11:22  up 7 days, 18:24, 1 user, load averages: 11.15 9.20 8.12
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+machdep.cpu.brand_string: Apple M5
+hw.memsize: 25769803776
+hw.ncpu: 10
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+blood 0.0.25 (store vintage #e480e909)
+Tue Dec 29 06:00:11 UTC 2026
+11:30  up 7 days, 18:32, 1 user, load averages: 5.97 7.21 7.74
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+Tue Dec 29 06:00:43 UTC 2026
+Tue Dec 29 06:04:53 UTC 2026

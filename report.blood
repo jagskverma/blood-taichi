@@ -1,0 +1,149 @@
+namespace report
+
+priv fn num(s:str) -> u64 {
+    std.num.parse_u64(s) ?? 0u64
+}
+
+priv fn fixed(x:f64) -> str {
+    if x<0.0 { return "-${fixed(-x)}" }
+    let v=(x*100.0+0.5).to_u64()
+    "${v/100}.${v/10%10}${v%10}"
+}
+
+priv fn median(a:[u64]) -> f64 {
+    assert a.len()>0 && a.len()%2==0
+    let mid=a.len()/2
+    (a[mid-1].to_f64()+a[mid].to_f64())/2.0
+}
+
+priv fn units(a:[u64],div:f64) -> str {
+    fixed(median(a)/div)
+}
+
+priv fn plot(title:str,subtitle:str) -> std.text.Builder {
+    let svg=std.text.Builder.new()
+    svg.push_str("<svg xmlns='http://www.w3.org/2000/svg' width='960' height='394' viewBox='0 0 960 394' font-family='Helvetica Neue,Arial,sans-serif' font-size='15' fill='#173341'>")
+    svg.push_str("<rect width='960' height='394' fill='#f6f8fa'/><text x='28' y='40' font-size='23' font-weight='bold'>$title</text><text x='28' y='68' fill='#456070'>$subtitle</text>")
+    svg
+}
+
+priv fn bar(mut svg:std.text.Builder,x:u64,y:u64,width:u64,color:str,label:str) {
+    svg.push_str("<rect x='$x' y='${y-10}' width='${width+1}' height='12' rx='2' fill='$color'/><text x='${x+width+9}' y='$y' font-size='13'>$label</text>")
+}
+
+priv fn collect(lines:[str],rows:u64,kind:str,col:u64) -> Vec<u64> {
+    let a:Vec<u64>=[]
+    let seen=Vec.filled(8,false)
+    for i in 1..lines.len() {
+        if lines[i]=="" { continue }
+        let f=std.text.split(lines[i],",")
+        assert f.len()==20
+        if num(f[0])!=rows || f[5]!=kind { continue }
+        let n=num(f[1])
+        assert n==2*rows && num(f[2])==a.len()
+        assert !seen[num(f[3])]
+        seen[num(f[3])]=true
+        assert num(f[7])==(if rows<=512 { 100u64 } else { 10u64 })
+        assert num(f[8])==2*num(f[7]) && num(f[9])==(rows+2)*(n+2)
+        assert num(f[17])>0 && num(f[18])>0
+        a.push(num(f[col]))
+    }
+    assert a.len()==8
+    move a
+}
+
+priv fn ms(lines:[str],rows:u64,kind:str,col:u64) -> str {
+    let values=collect(lines,rows,kind,col)
+    values.sort()
+    units(values,1000000.0)
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    if (std.sys.Env.arg(0) ?? "")=="groups" { quiet_report("results/groups")?; return }
+    if (std.sys.Env.arg(0) ?? "")=="atomic-screen" { screen_table(true)?; return }
+    if (std.sys.Env.arg(0) ?? "")=="atomic" { quiet_report("results/atomic")?; return }
+    if (std.sys.Env.arg(0) ?? "")=="scatter-screen" { screen_table(false)?; return }
+    if (std.sys.Env.arg(0) ?? "")=="scatter" { quiet_report("results/scatter")?; return }
+    if (std.sys.Env.arg(0) ?? "")=="aligned" { quiet_report("results/aligned")?; return }
+    if (std.sys.Env.arg(0) ?? "")=="quiet" { quiet_report("results/quiet")?; return }
+    if (std.sys.Env.arg(0) ?? "")=="m5" { m5_report()?; return }
+    if (std.sys.Env.arg(0) ?? "")=="m5-tune" { tuning_report()?; return }
+    let lines=std.text.split(std.sys.Fs.read_text("results/samples.csv") ?? "","\n")
+    assert lines.len()==322
+    let page=std.text.Builder.new()
+    let cold=std.text.Builder.new()
+    let speed=plot("Warm CPU speedup over adapted Taichi","Paired median by grid. Each group uses its own scale. Values above 1× favor Blood.")
+    let memory=plot("Peak resident memory   /   MiB","One-thread gather. Median process high-water mark through the timed batch, before output export.")
+    let methods=["ti1","plain","split","tiled","ti4","parallel","ti_add","scatter"]
+    let labels=["Taichi · 1","Plain · 1","Split · 1","Tiled · 1","Taichi · 4","Parallel · 4","Taichi add · 1","Scatter · 1"]
+    let sizes=[32u64,128,512,2048,4096]
+    page.push_str("# Matched CPU measurements\n\n[Protocol and interpretation](../REPORT.md) · [Raw samples](samples.csv) · [Startup and transfers](phases.md)\n\n")
+    page.push_str("![Speedups](speed.svg)\n\n![Memory](memory.svg)\n\n")
+    page.push_str("Eight fresh processes per row. Time is the median batch time divided by calls. Brackets show the middle half of trials (Tukey hinges). Speedup uses paired Taichi time divided by Blood time. RSS saved compares median peaks. Gcell/s counts visited source cells for scatter. Logical GB/s uses 20 B per gather and 36 B per scatter.\n")
+    cold.push_str("# Process phases\n\nMedian milliseconds per process, including one warm batch and one measured batch. Columns are separate medians and need not sum. First call includes Taichi JIT. Setup includes input transfer to fields. Export includes output transfer and file write. Total includes launch and shutdown. See [protocol](../REPORT.md).\n")
+    for (index,title) in [(0u64,"Split · 1 thread"),(1,"Parallel · 4 threads"),(2,"Scatter · 1 thread")] {
+        speed.push_str("<text x='${174+index*260}' y='112' font-weight='bold'>$title</text>")
+    }
+    memory.push_str("<text x='174' y='112' fill='#3851a2' font-weight='bold'>Taichi</text><text x='269' y='112' fill='#007967' font-weight='bold'>Blood split</text>")
+    for n in 0..sizes.len() {
+        let rows=sizes[n]
+        let cols=rows*2
+        let calls=if rows<=512 { 100.0f64 } else { 10.0f64 }
+        let y=151+49*n
+        let header="<text x='28' y='$y' font-weight='bold'>$rows × $cols</text>"
+        speed.push_str(header)
+        memory.push_str(header)
+        let heading="\n## $rows × $cols\n\n"
+        page.push_str(heading)
+        cold.push_str(heading)
+        page.push_str("| Method · threads | µs/step [Q1–Q3] | Gcell/s | GB/s | Speedup [Q1–Q3] | Peak MiB | RSS saved |\n|:--|--:|--:|--:|--:|--:|--:|\n")
+        cold.push_str("| Method · threads | Imports | Init | Read | Setup | First | Rest of warmup | Timed batch | Export | Total |\n|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n")
+        for k in 0..methods.len() {
+            let kind=methods[k]
+            let base=if k<4 { "ti1" } else if k<6 { "ti4" } else { "ti_add" }
+            let time=collect(lines,rows,kind,17)
+            let refns=collect(lines,rows,base,17)
+            let peak=collect(lines,rows,kind,18)
+            let refpeak=collect(lines,rows,base,18)
+            let ratios:Vec<u64>=[]
+            for i in 0..time.len() { ratios.push(refns[i]*1000000/time[i]) }
+            time.sort()
+            peak.sort()
+            refpeak.sort()
+            ratios.sort()
+            let perf=median(ratios)/1000000.0
+            let mib=median(peak)/1048576.0
+            let t=calls*1000.0
+            let rate=(rows*cols).to_f64()*calls/median(time)
+            let bytes=if k<6 { 20.0f64 } else { 36.0f64 }
+            let saving=100.0*(1.0-median(peak)/median(refpeak))
+            let timing="${units(time,t)} [${fixed((time[1]+time[2]).to_f64()/2.0/t)}–${fixed((time[5]+time[6]).to_f64()/2.0/t)}]"
+            let ratio=if kind==base { "—" } else {
+                "${fixed(perf)}× [${fixed((ratios[1]+ratios[2]).to_f64()/2000000.0)}–${fixed((ratios[5]+ratios[6]).to_f64()/2000000.0)}]"
+            }
+            let delta=if kind==base { "—" } else { "${fixed(saving)}%" }
+            page.push_str("| ${labels[k]} | $timing | ${fixed(rate)} | ${fixed(rate*bytes)} | $ratio | ${fixed(mib)} | $delta |\n")
+            cold.push_str("| ${labels[k]} |")
+            for col in [11u64,12,13,14,15,16,17,19,10] { cold.push_str(" ${ms(lines,rows,kind,col)} |") }
+            cold.push_str("\n")
+            if k==0 || k==2 {
+                let color=if k==0 { "#3851a2" } else { "#007967" }
+                bar(mut memory,174,y-7+k*8,(mib*1.15).to_u64(),color,fixed(mib))
+            }
+            if k==2 || k==5 || k==7 {
+                let left=if k==2 { 174u64 } else if k==5 { 434u64 } else { 694u64 }
+                let scale=if k==2 { 9.0f64 } else if k==5 { 16.0f64 } else { 64.0f64 }
+                let color=if perf<1.0 { "#b34520" } else { "#007967" }
+                bar(mut speed,left,y,(perf*scale).to_u64(),color,"${fixed(perf)}×")
+                let mark=left+scale.to_u64()
+                speed.push_str("<path d='M$mark ${y-14}v20' stroke='#172f38' stroke-width='1.5'/>")
+            }
+        }
+    }
+    speed.push_str("</svg>")
+    memory.push_str("</svg>")
+    std.sys.Fs.write_atomic("results/speed.svg",speed.view_of())?
+    std.sys.Fs.write_atomic("results/memory.svg",memory.view_of())?
+    std.sys.Fs.write_atomic("results/phases.md",cold.view_of())?
+    std.sys.Fs.write_atomic("results/tables.md",page.view_of())?
+}
